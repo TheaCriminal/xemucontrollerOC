@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/fast-hash.h"
+#include "qemu/thread.h"
 #include "renderer.h"
 #include <math.h>
 
@@ -600,6 +601,15 @@ static void create_clear_pipeline(PGRAPHState *pg)
     VK_CHECK(vkCreateGraphicsPipelines(r->device, r->vk_pipeline_cache, 1,
                                        &pipeline_info, NULL, &pipeline));
 
+    /*
+     * The driver may have started pipeline compile workers during the call
+     * above; from this claimed thread they inherit its single-CPU mask on
+     * Linux. Move them off so the next pipeline compiles in parallel. (The
+     * background sweeper covers the call itself.) A no-op on Windows and
+     * without a reserved core.
+     */
+    qemu_exclusive_core_sweep();
+
     snode->pipeline = pipeline;
     snode->layout = layout;
     snode->render_pass = pipeline_info.renderPass;
@@ -1019,6 +1029,15 @@ static void create_pipeline(PGRAPHState *pg)
     VkPipeline pipeline;
     VK_CHECK(vkCreateGraphicsPipelines(r->device, r->vk_pipeline_cache, 1,
                                        &pipeline_create_info, NULL, &pipeline));
+
+    /*
+     * The driver may have started pipeline compile workers during the call
+     * above; from this claimed thread they inherit its single-CPU mask on
+     * Linux. Move them off so the next pipeline compiles in parallel. (The
+     * background sweeper covers the call itself.) A no-op on Windows and
+     * without a reserved core.
+     */
+    qemu_exclusive_core_sweep();
 
     snode->pipeline = pipeline;
     snode->layout = layout;
