@@ -71,6 +71,14 @@ static GLuint create_gl_shader(GLenum gl_shader_type,
     glShaderSource(shader, 1, &code, 0);
     glCompileShader(shader);
 
+    /*
+     * A driver with threaded shader compilation starts its workers here, from
+     * this (claimed) thread, so they inherit its single-CPU mask on Linux. Move
+     * them to the other CPUs now rather than after the status query below
+     * has waited for them. A no-op on Windows and without a reserved core.
+     */
+    qemu_exclusive_core_sweep();
+
     /* Check it compiled */
     compiled = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
@@ -220,6 +228,8 @@ static void generate_shaders(PGRAPHGLState *r, ShaderBinding *binding)
 
     /* link the program */
     glLinkProgram(program);
+    /* As after glCompileShader(): move the driver's link workers off our core */
+    qemu_exclusive_core_sweep();
     GLint linked = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if(!linked) {
