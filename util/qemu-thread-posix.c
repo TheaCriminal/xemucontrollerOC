@@ -353,17 +353,23 @@ static void qemu_thread_atexit_notify(void *arg)
 #if defined(CONFIG_PTHREAD_AFFINITY_NP) && defined(__linux__)
 
 /*
- * State of the exclusive core, written once by qemu_exclusive_core_init().
- * exclusive_others is published last and is never freed, so a non-NULL
- * value means every other field is valid.
+ * State of each exclusive core, written once by
+ * qemu_exclusive_core_reserve(). .others is published last and is never
+ * freed, so a non-NULL value means every other field of the slot is valid.
  */
-static int exclusive_cpu = -1;              /* CPU claimed by the vCPU thread */
-static unsigned long exclusive_nbits;
-static unsigned long *exclusive_core;       /* the CPU plus its SMT siblings */
-static unsigned long *exclusive_others;     /* allowed CPUs outside the core */
-static int exclusive_claimed;
+typedef struct ExclusiveCore {
+    int cpu;                    /* CPU claimed by the thread */
+    unsigned long *core;        /* the CPU plus its SMT siblings */
+    unsigned long *others;      /* allowed CPUs outside this and earlier cores */
+    int claimed;
+} ExclusiveCore;
 
-/* True only in the thread that claimed the core. */
+static ExclusiveCore exclusive_cores[QEMU_EXCLUSIVE_CORE_ROLES];
+static unsigned long exclusive_nbits;   /* set with the first reservation */
+static int exclusive_claimant_tid[QEMU_EXCLUSIVE_CORE_ROLES];
+static int exclusive_sweeper_started;
+
+/* True only in a thread that claimed a core. */
 static __thread bool exclusive_claimant;
 
 static inline bool exclusive_core_is_claimant(void)
@@ -372,12 +378,231 @@ static inline bool exclusive_core_is_claimant(void)
 }
 
 /*
- * Linux threads inherit their creator's affinity. Once the vCPU thread has
- * claimed the core, every thread it creates would be pinned to that single
- * CPU. A thread created by the claimant calls this first thing: take the
- * core out of the inherited mask.
+ * CPUs outside every reserved core: where a thread that would be left with no
+ * CPU goes. Returns a new bitmap of exclusive_nbits, or NULL if no core is
+ * reserved yet.
+ */
+static unsigned long *exclusive_fallback_mask(void)
+{
+    unsigned long *fallback = NULL;
+    int r;
+
+    for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+        unsigned long *others =
+            qatomic_load_acquire(&exclusive_cores[r].others);
+
+        if (!others) {
+            continue;
+        }
+        if (!fallback) {
+            fallback = bitmap_new(exclusive_nbits);
+            bitmap_copy(fallback, others, exclusive_nbits);
+        } else {
+            bitmap_and(fallback, fallback, others, exclusive_nbits);
+        }
+    }
+    return fallback;
+}
+
+/* True if @tid is a thread that claimed a core, which must stay pinned. */
+static bool exclusive_tid_is_claimant(int tid)
+{
+    int r;
+
+    for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+        if (qatomic_load_acquire(&exclusive_claimant_tid[r]) == tid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True if @cpu is the single CPU a thread claimed. */
+static bool exclusive_cpu_is_claimed_cpu(unsigned long cpu)
+{
+    int r;
+
+    for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+        if (qatomic_load_acquire(&exclusive_cores[r].others) &&
+            (unsigned long)exclusive_cores[r].cpu == cpu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void qemu_exclusive_core_sweep(void)
+{
+    unsigned long *fallback, bit;
+    cpu_set_t *cur, *next;
+    size_t setsize;
+    struct dirent *de;
+    DIR *dir;
+
+    fallback = exclusive_fallback_mask();
+    if (!fallback) {
+        return;
+    }
+    dir = opendir("/proc/self/task");
+    if (!dir) {
+        g_free(fallback);
+        return;
+    }
+    setsize = CPU_ALLOC_SIZE(exclusive_nbits);
+    cur = CPU_ALLOC(exclusive_nbits);
+    next = CPU_ALLOC(exclusive_nbits);
+    g_assert(cur && next);
+    CPU_ZERO_S(setsize, next);
+    for (bit = find_first_bit(fallback, exclusive_nbits);
+         bit < exclusive_nbits;
+         bit = find_next_bit(fallback, exclusive_nbits, bit + 1)) {
+        CPU_SET_S(bit, setsize, next);
+    }
+
+    while ((de = readdir(dir))) {
+        int tid;
+
+        if (qemu_strtoi(de->d_name, NULL, 10, &tid) || tid <= 0 ||
+            exclusive_tid_is_claimant(tid)) {
+            continue;
+        }
+        CPU_ZERO_S(setsize, cur);
+        if (sched_getaffinity(tid, setsize, cur)) {
+            continue; /* most likely it has just exited */
+        }
+        /*
+         * A thread that a driver or library started from a claimant inherited
+         * its mask: exactly the one claimed CPU. Nothing else has that mask
+         * unless it was set on purpose to a single other CPU, which this does
+         * not touch.
+         */
+        if (CPU_COUNT_S(setsize, cur) != 1) {
+            continue;
+        }
+        for (bit = 0; bit < exclusive_nbits; bit++) {
+            if (CPU_ISSET_S(bit, setsize, cur)) {
+                break;
+            }
+        }
+        if (exclusive_cpu_is_claimed_cpu(bit)) {
+            sched_setaffinity(tid, setsize, next);
+        }
+    }
+    closedir(dir);
+    CPU_FREE(cur);
+    CPU_FREE(next);
+    g_free(fallback);
+}
+
+/* Number of threads in this process, or 0 if it cannot be read. */
+static long exclusive_count_threads(void)
+{
+    char buf[1024];
+    const char *p;
+    long n = 0;
+    FILE *f = fopen("/proc/self/stat", "r");
+
+    if (!f) {
+        return 0;
+    }
+    p = fgets(buf, sizeof(buf), f) ? strrchr(buf, ')') : NULL;
+    fclose(f);
+    /* Fields after the command name; num_threads is field 20. */
+    if (!p || sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u "
+                     "%*u %*u %*d %*d %*d %*d %ld", &n) != 1) {
+        return 0;
+    }
+    return n;
+}
+
+/*
+ * Catches what the claimants' drivers start. OpenGL and Vulkan drivers create
+ * shader compiler and submission threads, often lazily at the first compile.
+ * On Linux those threads inherit the claimant's single-CPU mask, so they would
+ * be stuck on the claimed CPU, fighting the thread that has to stay smooth and
+ * compiling on one CPU, which is what shows up as shader stutter. Sweep when
+ * the number of threads changes, and now and then regardless, to move them
+ * off. A caller that knows when a driver starts threads can also call
+ * qemu_exclusive_core_sweep() itself, which closes the window the polling
+ * interval leaves.
  *
- * Only threads created by the claimant do this. A thread created by anyone
+ * Drivers start most of their threads early: at context creation and at the
+ * first compiles. So the sweeper polls every 5 ms for the first minute, then
+ * every 50 ms, and backs off further while the thread count stays unchanged,
+ * up to one poll every 500 ms, so an idle emulator is not woken needlessly.
+ * Any change in the thread count snaps it back to 50 ms.
+ */
+#define EXCLUSIVE_SWEEPER_FAST_US       (5 * 1000)
+#define EXCLUSIVE_SWEEPER_BASE_US       (50 * 1000)
+#define EXCLUSIVE_SWEEPER_MAX_US        (500 * 1000)
+#define EXCLUSIVE_SWEEPER_FAST_PHASE_US (60 * G_USEC_PER_SEC)
+/* Unchanged polls at one interval before it is doubled */
+#define EXCLUSIVE_SWEEPER_STABLE_POLLS  40
+
+/*
+ * How long to sleep before the next poll. @cur is the interval just used,
+ * @changed whether the thread count differed from the previous poll,
+ * @fast_phase whether the first minute is still running, and @stable counts
+ * consecutive unchanged polls at @cur.
+ */
+static int64_t exclusive_sweeper_next_interval(int64_t cur, bool changed,
+                                               bool fast_phase,
+                                               unsigned *stable)
+{
+    if (fast_phase) {
+        *stable = 0;
+        return EXCLUSIVE_SWEEPER_FAST_US;
+    }
+    if (changed || cur < EXCLUSIVE_SWEEPER_BASE_US) {
+        *stable = 0;
+        return EXCLUSIVE_SWEEPER_BASE_US;
+    }
+    if (++*stable >= EXCLUSIVE_SWEEPER_STABLE_POLLS) {
+        *stable = 0;
+        return MIN(cur * 2, EXCLUSIVE_SWEEPER_MAX_US);
+    }
+    return cur;
+}
+
+static void *exclusive_core_sweeper(void *arg)
+{
+    /*
+     * A full sweep also runs at least every 250 ms regardless of the count,
+     * which catches a thread that started while another exited, leaving the
+     * count unchanged. Once the poll interval is longer than that, every poll
+     * does a full sweep.
+     */
+    const int64_t full_sweep_us = 250 * 1000;
+    int64_t start = g_get_monotonic_time(), last_full = start;
+    int64_t interval = EXCLUSIVE_SWEEPER_FAST_US;
+    unsigned stable = 0;
+    long last = 0;
+
+    for (;;) {
+        int64_t now = g_get_monotonic_time();
+        long n = exclusive_count_threads();
+        bool changed = n != last;
+
+        if (changed || now - last_full >= full_sweep_us) {
+            last = n;
+            last_full = now;
+            qemu_exclusive_core_sweep();
+        }
+        interval = exclusive_sweeper_next_interval(
+            interval, changed, now - start < EXCLUSIVE_SWEEPER_FAST_PHASE_US,
+            &stable);
+        g_usleep(interval);
+    }
+    return NULL;
+}
+
+/*
+ * Linux threads inherit their creator's affinity. Once a thread has claimed a
+ * core, every thread it creates would be pinned to that single CPU. A thread
+ * created by a claimant calls this first thing: take every reserved core out
+ * of the inherited mask.
+ *
+ * Only threads created by a claimant do this. A thread created by anyone
  * else inherits a mask that was already cleared at init, or one that was set
  * on purpose (for example a ThreadContext's), and that explicit placement
  * is left alone.
@@ -385,23 +610,37 @@ static inline bool exclusive_core_is_claimant(void)
 static void exclusive_core_leave_self(void)
 {
     QemuThread self;
-    unsigned long *cur = NULL, nbits = 0;
+    unsigned long *cur = NULL, *fallback, nbits = 0;
+    bool changed = false;
+    int r;
 
-    if (!qatomic_load_acquire(&exclusive_others)) {
+    fallback = exclusive_fallback_mask();
+    if (!fallback) {
         return;
     }
     qemu_thread_get_self(&self);
     if (qemu_thread_get_affinity(&self, &cur, &nbits)) {
+        g_free(fallback);
         return;
     }
-    if (nbits >= exclusive_nbits &&
-        bitmap_intersects(cur, exclusive_core, exclusive_nbits)) {
-        bitmap_andnot(cur, cur, exclusive_core, exclusive_nbits);
-        if (bitmap_empty(cur, exclusive_nbits)) {
-            bitmap_copy(cur, exclusive_others, exclusive_nbits);
+    if (nbits >= exclusive_nbits) {
+        for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+            ExclusiveCore *slot = &exclusive_cores[r];
+
+            if (qatomic_load_acquire(&slot->others) &&
+                bitmap_intersects(cur, slot->core, exclusive_nbits)) {
+                bitmap_andnot(cur, cur, slot->core, exclusive_nbits);
+                changed = true;
+            }
         }
-        qemu_thread_set_affinity(&self, cur, exclusive_nbits);
+        if (changed) {
+            if (bitmap_empty(cur, exclusive_nbits)) {
+                bitmap_copy(cur, fallback, exclusive_nbits);
+            }
+            qemu_thread_set_affinity(&self, cur, exclusive_nbits);
+        }
     }
+    g_free(fallback);
     g_free(cur);
 }
 
@@ -807,23 +1046,51 @@ static void free_saved_affinity(GArray *saved)
     g_array_free(saved, TRUE);
 }
 
-int qemu_exclusive_core_init(void)
+/* True if @cpu is inside a core already reserved for another role. */
+static bool exclusive_cpu_reserved(int cpu)
 {
+    int r;
+
+    for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+        ExclusiveCore *slot = &exclusive_cores[r];
+
+        if (qatomic_load_acquire(&slot->others) && test_bit(cpu, slot->core)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int qemu_exclusive_core_reserve(QemuExclusiveCoreRole role)
+{
+    ExclusiveCore *slot;
+    unsigned min_others;
     QemuThread self;
     unsigned long best_capacity = 0, best_freq = 0, best_l3 = 0;
     const char *prefer = getenv("XEMU_EXCLUSIVE_CORE_PREFER");
     bool use_l3 = !(prefer && !strcmp(prefer, "freq"));
     int best = -1;
     unsigned long *allowed = NULL, *pcores, nbits = 0;
-    int cpu, ret = -ENOENT;
+    unsigned long *best_siblings = NULL, *best_others = NULL;
+    bool too_few = false;
+    int cpu, r, ret;
 
-    if (qatomic_load_acquire(&exclusive_others)) {
+    if ((unsigned)role >= QEMU_EXCLUSIVE_CORE_ROLES) {
+        return -EINVAL;
+    }
+    slot = &exclusive_cores[role];
+    min_others = qemu_exclusive_core_min_other_cpus(role);
+    if (qatomic_load_acquire(&slot->others)) {
         return -EALREADY;
     }
 
     qemu_thread_get_self(&self);
     if (qemu_thread_get_affinity(&self, &allowed, &nbits)) {
         return -EINVAL;
+    }
+    if (exclusive_nbits && exclusive_nbits != nbits) {
+        g_free(allowed);
+        return -EINVAL; /* the masks of two reservations must be comparable */
     }
 
     /* Only present on hybrid Intel CPUs: restrict the choice to P-cores. */
@@ -837,109 +1104,168 @@ int qemu_exclusive_core_init(void)
      * Search from the top and keep the first of equals, since low CPU numbers
      * tend to receive the IRQs. Set XEMU_EXCLUSIVE_CORE_PREFER=freq to ignore
      * the L3 size and pick by frequency alone.
+     *
+     * A core whose removal would leave fewer than EXCLUSIVE_CORE_MIN_OTHER_CPUS
+     * CPUs is not a candidate at all, so it can never outrank one that fits.
      */
     for (cpu = nbits - 1; cpu >= 0; cpu--) {
-        unsigned long capacity, freq, l3;
+        unsigned long capacity, freq, l3, *siblings, *others;
+        char path[128];
 
-        if (!test_bit(cpu, allowed) || (pcores && !test_bit(cpu, pcores))) {
+        if (!test_bit(cpu, allowed) || (pcores && !test_bit(cpu, pcores)) ||
+            exclusive_cpu_reserved(cpu)) {
             continue;
         }
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
+                 cpu);
+        siblings = read_cpulist(path, nbits);
+        if (!siblings) {
+            continue;
+        }
+        /*
+         * siblings includes cpu itself: the whole core goes away, and so does
+         * every core already reserved for another role.
+         */
+        others = bitmap_new(nbits);
+        bitmap_andnot(others, allowed, siblings, nbits);
+        for (r = 0; r < QEMU_EXCLUSIVE_CORE_ROLES; r++) {
+            if (qatomic_load_acquire(&exclusive_cores[r].others)) {
+                bitmap_andnot(others, others, exclusive_cores[r].core, nbits);
+            }
+        }
+        if ((unsigned)bitmap_count_one(others, nbits) < min_others) {
+            too_few = true;
+            g_free(others);
+            g_free(siblings);
+            continue;
+        }
+
         capacity = read_cpu_attr(cpu, "cpu_capacity");
         l3 = use_l3 ? read_cpu_l3_kib(cpu) : 0;
         freq = read_cpu_attr(cpu, "cpufreq/cpuinfo_max_freq");
         if (best < 0 || capacity > best_capacity ||
             (capacity == best_capacity &&
              (l3 > best_l3 || (l3 == best_l3 && freq > best_freq)))) {
+            g_free(best_siblings);
+            g_free(best_others);
+            best_siblings = siblings;
+            best_others = others;
             best = cpu;
             best_capacity = capacity;
             best_l3 = l3;
             best_freq = freq;
-        }
-    }
-
-    if (best >= 0) {
-        char path[128];
-        unsigned long *siblings, *others;
-
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
-                 best);
-        siblings = read_cpulist(path, nbits);
-        if (siblings) {
-            /* siblings includes best itself: the whole core goes away. */
-            others = bitmap_new(nbits);
-            bitmap_andnot(others, allowed, siblings, nbits);
-            if (bitmap_count_one(others, nbits) <
-                EXCLUSIVE_CORE_MIN_OTHER_CPUS) {
-                ret = -ENOSPC;
-            } else {
-                GArray *saved = g_array_new(FALSE, FALSE,
-                                            sizeof(SavedAffinity));
-
-                ret = exclude_core_from_threads(siblings, others, nbits,
-                                                saved);
-                if (ret) {
-                    /* Undo a partial change. */
-                    restore_threads_affinity(saved, nbits);
-                }
-                free_saved_affinity(saved);
-                if (!ret) {
-                    exclusive_cpu = best;
-                    exclusive_nbits = nbits;
-                    exclusive_core = siblings;
-                    siblings = NULL;
-                    /* Publish last: it makes everything above visible. */
-                    qatomic_store_release(&exclusive_others, others);
-                    others = NULL;
-                    fprintf(stderr, "qemu: exclusive core: CPU %d "
-                            "(L3 %lu KiB)\n", best, best_l3);
-                }
-            }
+        } else {
             g_free(others);
             g_free(siblings);
         }
     }
+
+    if (best < 0) {
+        ret = too_few ? -ENOSPC : -ENOENT;
+    } else {
+        GArray *saved = g_array_new(FALSE, FALSE, sizeof(SavedAffinity));
+
+        ret = exclude_core_from_threads(best_siblings, best_others, nbits,
+                                        saved);
+        if (ret) {
+            /* Undo a partial change. */
+            restore_threads_affinity(saved, nbits);
+        }
+        free_saved_affinity(saved);
+        if (!ret) {
+            slot->cpu = best;
+            slot->core = best_siblings;
+            best_siblings = NULL;
+            if (!exclusive_nbits) {
+                exclusive_nbits = nbits;
+            }
+            /* Publish last: it makes everything above visible. */
+            qatomic_store_release(&slot->others, best_others);
+            best_others = NULL;
+            fprintf(stderr, "qemu: exclusive %s core: CPU %d (L3 %lu KiB)\n",
+                    qemu_exclusive_core_role_name(role), best, best_l3);
+        }
+    }
+    g_free(best_siblings);
+    g_free(best_others);
 
     g_free(pcores);
     g_free(allowed);
     return ret;
 }
 
-int qemu_thread_use_exclusive_core(void)
+int qemu_thread_use_exclusive_core_for(QemuExclusiveCoreRole role)
 {
+    ExclusiveCore *slot;
     QemuThread self;
     unsigned long *map;
-    int err;
+    int err, tid;
 
-    if (!qatomic_load_acquire(&exclusive_others)) {
+    if ((unsigned)role >= QEMU_EXCLUSIVE_CORE_ROLES) {
+        return -EINVAL;
+    }
+    slot = &exclusive_cores[role];
+    if (!qatomic_load_acquire(&slot->others)) {
         return -ENOENT;
     }
-    if (qatomic_xchg(&exclusive_claimed, 1)) {
-        return -EBUSY; /* one thread only */
+    if (exclusive_claimant) {
+        return -EBUSY; /* a thread claims one core only */
     }
+    if (qatomic_xchg(&slot->claimed, 1)) {
+        return -EBUSY; /* one thread per core */
+    }
+    /*
+     * Register as a claimant before the affinity changes. The sweeper, which
+     * may already be running for another role, moves every thread that has
+     * exactly one reserved CPU as its mask unless it is a registered
+     * claimant, so registering afterwards would let it unpin this thread the
+     * moment it is pinned.
+     */
+    tid = qemu_get_thread_id();
+    exclusive_claimant = true;
+    qatomic_store_release(&exclusive_claimant_tid[role], tid);
     map = bitmap_new(exclusive_nbits);
-    set_bit(exclusive_cpu, map);
+    set_bit(slot->cpu, map);
     qemu_thread_get_self(&self);
     err = qemu_thread_set_affinity(&self, map, exclusive_nbits);
     g_free(map);
     if (err) {
-        qatomic_set(&exclusive_claimed, 0);
+        qatomic_set(&exclusive_claimant_tid[role], 0);
+        exclusive_claimant = false;
+        qatomic_set(&slot->claimed, 0);
+        fprintf(stderr, "qemu: exclusive %s core: thread %d could not claim "
+                "CPU %d: %s\n", qemu_exclusive_core_role_name(role),
+                tid, slot->cpu, strerror(err));
         return -abs(err);
     }
-    exclusive_claimant = true;
+    fprintf(stderr, "qemu: exclusive %s core: thread %d claimed CPU %d\n",
+            qemu_exclusive_core_role_name(role), tid,
+            slot->cpu);
+    /* Created by a claimant, so it keeps off the reserved cores itself. */
+    if (!qatomic_xchg(&exclusive_sweeper_started, 1)) {
+        QemuThread sweeper;
+
+        qemu_thread_create(&sweeper, "xemu.coresweep", exclusive_core_sweeper,
+                           NULL, QEMU_THREAD_DETACHED);
+    }
     return 0;
 }
 
 #else /* no pthread affinity or not Linux */
 
-int qemu_exclusive_core_init(void)
+int qemu_exclusive_core_reserve(QemuExclusiveCoreRole role)
 {
     return -ENOSYS;
 }
 
-int qemu_thread_use_exclusive_core(void)
+int qemu_thread_use_exclusive_core_for(QemuExclusiveCoreRole role)
 {
     return -ENOSYS;
+}
+
+void qemu_exclusive_core_sweep(void)
+{
 }
 
 #endif
