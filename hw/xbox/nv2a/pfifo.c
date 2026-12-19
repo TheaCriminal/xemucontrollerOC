@@ -457,6 +457,17 @@ void *pfifo_thread(void *arg)
 {
     NV2AState *d = (NV2AState *)arg;
 
+    /*
+     * This thread runs PFIFO and, through the puller, PGRAPH and the renderer,
+     * so it gets the GPU's exclusive core. Claim it first, before
+     * pgraph_init_thread() and anything else that can make the graphics driver
+     * start worker threads (shader compilers, submission threads). Best
+     * effort: harmless (-ENOENT) if no core was reserved at startup. The first
+     * claim also starts a sweeper that moves the driver's workers, which
+     * inherit this thread's single-CPU mask on Linux, out to the other CPUs.
+     */
+    qemu_thread_use_exclusive_core_for(QEMU_EXCLUSIVE_CORE_GPU);
+
     pgraph_init_thread(d);
 
     rcu_register_thread();
