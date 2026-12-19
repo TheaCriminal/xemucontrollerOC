@@ -1331,6 +1331,28 @@ static void init_sdl_app_metadata(void)
                                "https://xemu.app");
 }
 
+/*
+ * qemu_init() applies the seccomp sandbox after main() has reserved the core
+ * but before any vCPU thread exists. With resourcecontrol=deny the filter
+ * blocks sched_setaffinity, so the vCPU could never claim the core, and the
+ * reservation, which also takes capacity from every other thread, could not
+ * be undone under the same filter. Skip it up front in that case. Only
+ * -sandbox given on the command line is seen here, not one set in a config
+ * file.
+ */
+static bool sandbox_denies_resourcecontrol(int argc, char **argv)
+{
+    for (int i = 1; i + 1 < argc; i++) {
+        if (argv[i] && argv[i + 1] &&
+            (strcmp(argv[i], "-sandbox") == 0 ||
+             strcmp(argv[i], "--sandbox") == 0) &&
+            strstr(argv[i + 1], "resourcecontrol=deny")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     QemuThread thread;
@@ -1366,21 +1388,45 @@ int main(int argc, char **argv)
     fprintf(stderr, "xemu_date: %s\n", xemu_date);
 
     /*
-     * Reserve one physical core for the vCPU thread. This must run here, on
-     * the process main thread and before any other thread is created, so
-     * that qemu_main, the display and driver threads all start off the
-     * reserved core. Failure is harmless: affinity is left untouched.
-     * Set XEMU_NO_EXCLUSIVE_CORE to skip it.
+     * Reserve one physical core for the vCPU thread and another for the nv2a
+     * (the thread that runs PFIFO/PGRAPH). This must run here, on the process
+     * main thread and before any other thread is created, so that qemu_main,
+     * the display and driver threads all start off the reserved cores. The
+     * vCPU goes first so that it gets the best core; the GPU takes the best
+     * one left and needs more CPUs to remain (see thread.h). Either may fail
+     * on its own, harmlessly: affinity is left untouched.
+     * Set XEMU_NO_EXCLUSIVE_CORE to skip both, or XEMU_NO_EXCLUSIVE_GPU_CORE
+     * to skip just the GPU's.
      */
-    if (!getenv("XEMU_NO_EXCLUSIVE_CORE")) {
-        int ret = qemu_exclusive_core_init();
+    if (sandbox_denies_resourcecontrol(argc, argv)) {
+        fprintf(stderr, "xemu: exclusive cores not used: "
+                "-sandbox resourcecontrol=deny\n");
+    } else if (!getenv("XEMU_NO_EXCLUSIVE_CORE")) {
+        static const struct {
+            QemuExclusiveCoreRole role;
+            const char *what;
+            const char *skip_env;
+        } cores[] = {
+            { QEMU_EXCLUSIVE_CORE_VCPU, "vCPU", NULL },
+            { QEMU_EXCLUSIVE_CORE_GPU, "GPU", "XEMU_NO_EXCLUSIVE_GPU_CORE" },
+        };
 
-        if (ret == 0) {
-            fprintf(stderr, "xemu: reserved one CPU core for the vCPU\n");
-        } else {
-            fprintf(stderr, "xemu: exclusive vCPU core not used: %s\n",
-                    ret == -ENOSPC ? "too few CPUs would remain"
-                                   : strerror(-ret));
+        for (size_t i = 0; i < ARRAY_SIZE(cores); i++) {
+            int ret;
+
+            if (cores[i].skip_env && getenv(cores[i].skip_env)) {
+                continue;
+            }
+            ret = qemu_exclusive_core_reserve(cores[i].role);
+            if (ret == 0) {
+                fprintf(stderr, "xemu: reserved one CPU core for the %s\n",
+                        cores[i].what);
+            } else {
+                fprintf(stderr, "xemu: exclusive %s core not used: %s\n",
+                        cores[i].what,
+                        ret == -ENOSPC ? "too few CPUs would remain"
+                                       : strerror(-ret));
+            }
         }
     }
 
