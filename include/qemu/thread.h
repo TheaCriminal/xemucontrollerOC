@@ -213,59 +213,128 @@ int qemu_thread_get_affinity(QemuThread *thread, unsigned long **host_cpus,
                              unsigned long *nbits);
 
 /*
+ * Exclusive cores. Each role reserves its own physical core.
+ *
  * Don't reserve a core if fewer than this many logical CPUs would remain.
- * Emulators such as Xemu run several busy threads besides the vCPU (main
- * loop, GPU, audio, driver workers), and a reserved core takes all of its SMT
- * siblings with it. Fewer than this and pinning is likely to be a net loss.
+ * Emulators such as Xemu run several busy threads besides the vCPU and the
+ * GPU (main loop, audio, driver workers), and a reserved core takes all of its
+ * SMT siblings with it. Fewer than this and pinning is likely to be a net
+ * loss. The count is of the CPUs left outside *every* reserved core, so a GPU
+ * core is reserved only if enough remain after the vCPU's core is gone too.
  */
-#define EXCLUSIVE_CORE_MIN_OTHER_CPUS 4
+#define EXCLUSIVE_CORE_MIN_OTHER_CPUS 4       /* vCPU */
+#define EXCLUSIVE_CORE_MIN_OTHER_CPUS_GPU 6   /* GPU (nv2a) */
+
+typedef enum QemuExclusiveCoreRole {
+    QEMU_EXCLUSIVE_CORE_VCPU,
+    QEMU_EXCLUSIVE_CORE_GPU,
+    QEMU_EXCLUSIVE_CORE_ROLES,
+} QemuExclusiveCoreRole;
+
+static inline unsigned qemu_exclusive_core_min_other_cpus(
+    QemuExclusiveCoreRole role)
+{
+    return role == QEMU_EXCLUSIVE_CORE_GPU ? EXCLUSIVE_CORE_MIN_OTHER_CPUS_GPU
+                                           : EXCLUSIVE_CORE_MIN_OTHER_CPUS;
+}
+
+static inline const char *qemu_exclusive_core_role_name(
+    QemuExclusiveCoreRole role)
+{
+    return role == QEMU_EXCLUSIVE_CORE_GPU ? "GPU" : "vCPU";
+}
 
 /**
- * qemu_exclusive_core_init:
+ * qemu_exclusive_core_reserve:
+ * @role: what the core is for
  *
  * Pick one physical core and move this process's other work off all of its
- * logical CPUs (SMT siblings included). Call once, from the main thread,
- * early in startup.
+ * logical CPUs (SMT siblings included). Call from the main thread, early in
+ * startup, once per role. Roles are independent: each takes a different core,
+ * and a role can be reserved even if another was skipped or failed. Reserve
+ * the vCPU first so that it gets the best core.
  *
- * The core is the best one allowed: on hybrid CPUs a P-core (highest
- * capacity/EfficiencyClass), then the one with the largest L3 cache (the
- * 3D V-Cache CCD of a dual-CCD Ryzen X3D), then the highest frequency on
- * Linux or the highest-numbered core on Windows. Set the environment variable
- * XEMU_EXCLUSIVE_CORE_PREFER=freq to ignore the L3 size.
+ * The core is the best one allowed and not already reserved: on hybrid CPUs a
+ * P-core (highest capacity/EfficiencyClass), then the one with the largest L3
+ * cache (the 3D V-Cache CCD of a dual-CCD Ryzen X3D), then the highest
+ * frequency on Linux or the highest-numbered core on Windows. Set the
+ * environment variable XEMU_EXCLUSIVE_CORE_PREFER=freq to ignore the L3 size.
  *
- * Threads created through qemu_thread_create() keep off the core, including
- * ones created by the thread that later claims it (Linux threads would
- * otherwise inherit that thread's single-CPU mask). Affinity set explicitly
- * on a thread afterwards, for example by a ThreadContext, is honored even if
- * it includes the reserved core.
+ * Only cores whose removal leaves at least
+ * qemu_exclusive_core_min_other_cpus(@role) logical CPUs outside all reserved
+ * cores are considered, and the best of those is taken.
  *
- * This does not isolate the core: other processes and interrupts can still
- * use it. On Windows the core is excluded through CPU Sets where available,
- * which also covers threads created by drivers and other libraries; with the
- * hard-affinity fallback, threads created outside qemu_thread_create() can
- * use the reserved CPU. On Linux, threads created by libraries from the
- * claiming thread inherit its single-CPU mask.
+ * Threads created through qemu_thread_create() keep off every reserved core,
+ * including ones created by a thread that later claims one (Linux threads
+ * would otherwise inherit that thread's single-CPU mask). Affinity set
+ * explicitly on a thread afterwards, for example by a ThreadContext, is
+ * honored even if it includes a reserved core.
  *
- * Returns 0 on success or a negative errno: -ENOSPC if too few CPUs would
- * remain, -EALREADY if called twice. Failure is not fatal: the process
- * simply keeps its normal affinity.
+ * This does not isolate the cores: other processes and interrupts can still
+ * use them. On Windows the cores are excluded through CPU Sets where
+ * available, which also covers threads created by drivers and other
+ * libraries. With the hard-affinity fallback the process affinity is left
+ * alone, so explicit placement may still use any CPU of a core, but threads
+ * created outside qemu_thread_create() inherit it and can use the whole
+ * reserved cores. On Linux, threads that drivers and libraries start from a
+ * claiming thread (shader compilers, for example) inherit its single-CPU mask,
+ * so a sweeper started by the first claim moves them out to the other CPUs
+ * within a few milliseconds, or up to half a second once the thread count has
+ * been stable for a while; see qemu_exclusive_core_sweep().
+ *
+ * Returns 0 on success or a negative errno: -ENOSPC if no core can be
+ * reserved without leaving too few CPUs, -EALREADY if the role was already
+ * reserved. Failure is not fatal: the process simply keeps its normal
+ * affinity.
  *
  * Do not call it if the process will later be sandboxed against changing
- * affinity (QEMU -sandbox resourcecontrol=deny): the vCPU could never claim
- * the core and the reservation could not be undone.
+ * affinity (QEMU -sandbox resourcecontrol=deny): the thread could never claim
+ * the core and the reservation could not be undone. QEMU parses -sandbox after
+ * the caller is likely to run, so the caller has to check for it itself, as
+ * xemu's main() does for -sandbox given on the command line.
  */
-int qemu_exclusive_core_init(void);
+int qemu_exclusive_core_reserve(QemuExclusiveCoreRole role);
 
 /**
- * qemu_thread_use_exclusive_core:
+ * qemu_thread_use_exclusive_core_for:
+ * @role: the role to claim
  *
- * Move the *calling* thread onto the core reserved by
- * qemu_exclusive_core_init(). Only one thread can claim it; use it only
- * when there is a single vCPU thread.
+ * Move the *calling* thread onto the core reserved for @role. Only one thread
+ * can claim each role, and a thread can claim only one. For the vCPU, use it
+ * only when there is a single vCPU thread; for the GPU, call it first thing in
+ * the thread that runs PGRAPH.
  *
- * Returns 0 on success, -EBUSY if already claimed, or another negative errno.
+ * Returns 0 on success, -ENOENT if the role was not reserved, -EBUSY if it or
+ * the calling thread is already claimed, or another negative errno.
  */
-int qemu_thread_use_exclusive_core(void);
+int qemu_thread_use_exclusive_core_for(QemuExclusiveCoreRole role);
+
+/**
+ * qemu_exclusive_core_sweep:
+ *
+ * On Linux, a thread that a driver or library starts from a claimant inherits
+ * its single-CPU mask and would be stuck on the claimed core. This moves every
+ * such thread out to the CPUs outside the reserved cores. A thread started
+ * through qemu_thread_create() never needs it, and a background sweeper also
+ * does this once a core is claimed (every few milliseconds at first, backing
+ * off to twice a second while the thread count stays unchanged), so calling it
+ * is optional: call it right after an operation that makes a driver start worker
+ * threads, such as submitting a shader for compilation, to close that window.
+ * It is cheap and safe to call from any thread, and does nothing on Windows or
+ * when no core is claimed.
+ */
+void qemu_exclusive_core_sweep(void);
+
+/* The vCPU role, under the names the accelerators use. */
+static inline int qemu_exclusive_core_init(void)
+{
+    return qemu_exclusive_core_reserve(QEMU_EXCLUSIVE_CORE_VCPU);
+}
+
+static inline int qemu_thread_use_exclusive_core(void)
+{
+    return qemu_thread_use_exclusive_core_for(QEMU_EXCLUSIVE_CORE_VCPU);
+}
 
 void *qemu_thread_join(QemuThread *thread);
 void qemu_thread_get_self(QemuThread *thread);
