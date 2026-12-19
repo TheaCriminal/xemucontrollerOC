@@ -220,8 +220,8 @@ bool Win32DxgiPresenter::CreateSharedResources(int width, int height)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     };
 
-    auto create_fbo = [this, width, height](GLuint &fbo,
-                                            GLuint framebuffer_tex) {
+    auto create_fbo = [this, width, height](GLuint &fbo, GLuint framebuffer_tex,
+                                            bool release_on_failure = true) {
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -232,7 +232,9 @@ bool Win32DxgiPresenter::CreateSharedResources(int width, int height)
                     "win32_dxgi_present: FBO incomplete (status=0x%X, "
                     "GLError=%u, w=%d, h=%d)\n",
                     status, glGetError(), width, height);
-            ReleaseSharedResources();
+            if (release_on_failure) {
+                ReleaseSharedResources();
+            }
             return false;
         }
 
@@ -285,7 +287,22 @@ bool Win32DxgiPresenter::CreateSharedResources(int width, int height)
         return false;
     }
 
-    if (!create_fbo(m_interop_fbo, m_interop_tex)) {
+    // The interop texture has no GL-visible storage until it is locked, and
+    // NVIDIA drivers report GL_FRAMEBUFFER_UNSUPPORTED (0x8CDD) if an FBO
+    // using it is validated while unlocked. Lock around attach + check.
+    if (!m_wgl_dx_lock_objects_nv(m_wgl_device, 1, &m_wgl_object)) {
+        fprintf(stderr,
+                "win32_dxgi_present: wglDXLockObjectsNV failed during setup "
+                "(WinError=0x%X)\n",
+                static_cast<unsigned int>(GetLastError()));
+        ReleaseSharedResources();
+        return false;
+    }
+    bool interop_fbo_ok =
+        create_fbo(m_interop_fbo, m_interop_tex, /*release_on_failure=*/false);
+    m_wgl_dx_unlock_objects_nv(m_wgl_device, 1, &m_wgl_object);
+    if (!interop_fbo_ok) {
+        ReleaseSharedResources();
         return false;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -582,7 +599,6 @@ void Win32DxgiPresenter::EndFrame(bool vsync)
         Cleanup();
         return;
     }
-    m_wgl_dx_lock_objects_nv(m_wgl_device, 1, &m_wgl_object);
 
     // Blit from render FBO to interop FBO with vertical flip to convert OpenGL
     // (Y-up) to D3D11 (Y-down)
