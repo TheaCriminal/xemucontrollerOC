@@ -116,16 +116,21 @@ bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
         static const struct {
             XboxEEPROMVersion ver;
             const char *code;
-            int first, last, lines;
+            int first, last, lines, units;  // units: max per week
         } factories[] = {
             // 1.0: Mexico until just before its switch to 1.1, and Hungary
-            { XBOX_EEPROM_VERSION_R1, "02", XBOX_WEEK(1, 40), XBOX_WEEK(2, 39), 6 },
-            { XBOX_EEPROM_VERSION_R1, "03", XBOX_WEEK(1, 40), XBOX_WEEK(1, 52), 4 },
+            { XBOX_EEPROM_VERSION_R1, "02", XBOX_WEEK(1, 40), XBOX_WEEK(2, 39), 6,
+              110000 },
+            { XBOX_EEPROM_VERSION_R1, "03", XBOX_WEEK(1, 40), XBOX_WEEK(1, 52), 4,
+              95000 },
             // 1.1 - 1.4: late Mexico and China
-            { XBOX_EEPROM_VERSION_R2, "02", XBOX_WEEK(2, 45), XBOX_WEEK(2, 52), 6 },
-            { XBOX_EEPROM_VERSION_R2, "05", XBOX_WEEK(2, 45), XBOX_WEEK(4, 13), 6 },
+            { XBOX_EEPROM_VERSION_R2, "02", XBOX_WEEK(2, 45), XBOX_WEEK(2, 52), 6,
+              110000 },
+            { XBOX_EEPROM_VERSION_R2, "05", XBOX_WEEK(2, 45), XBOX_WEEK(4, 13), 6,
+              100000 },
             // 1.6: China
-            { XBOX_EEPROM_VERSION_R3, "05", XBOX_WEEK(4, 14), XBOX_WEEK(5, 52), 6 },
+            { XBOX_EEPROM_VERSION_R3, "05", XBOX_WEEK(4, 14), XBOX_WEEK(5, 52), 6,
+              100000 },
         };
         G_STATIC_ASSERT(sizeof(e.serial) == 12);
 
@@ -159,7 +164,7 @@ bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
         int year = when / 52;
         int week = when % 52 + 1;
         int line = g_random_int_range(1, factories[f].lines + 1);
-        int unit = g_random_int_range(1, 200001);     // per factory, per week
+        int unit = g_random_int_range(1, factories[f].units + 1);
 
         char buf[13];                                 // 12 digits + NUL
         snprintf(buf, sizeof(buf), "%1d%06d%1d%02d%s",
