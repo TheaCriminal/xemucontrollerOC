@@ -350,6 +350,216 @@ static int get_mod_state(void)
     }
 }
 
+/*
+ * Clipboard paste into the emulated USB keyboard.
+ *
+ * Ctrl+V types the host clipboard into the guest one key at a time through
+ * the same path as physical key presses (qkbd_state_key_event), so it needs
+ * an attached usb-kbd (see https://xemu.app/docs/keyboard/).  Only printable
+ * US-layout ASCII is typed; anything else (newlines, tabs, non-ASCII) is
+ * skipped.  Keys are held and released slowly because the guest only samples
+ * the keyboard once per frame and ignores repeats of an unchanged report.
+ */
+#define PASTE_MAX_CHARS   256
+#define PASTE_KEY_DOWN_MS 45
+#define PASTE_KEY_GAP_MS  45
+
+static const struct { QKeyCode key; bool shift; } paste_keymap[0x7f - 0x20] = {
+    /* ' '   */ { Q_KEY_CODE_SPC, false },
+    /* '!'   */ { Q_KEY_CODE_1, true },
+    /* '"'   */ { Q_KEY_CODE_APOSTROPHE, true },
+    /* '#'   */ { Q_KEY_CODE_3, true },
+    /* '$'   */ { Q_KEY_CODE_4, true },
+    /* '%'   */ { Q_KEY_CODE_5, true },
+    /* '&'   */ { Q_KEY_CODE_7, true },
+    /* "'"   */ { Q_KEY_CODE_APOSTROPHE, false },
+    /* '('   */ { Q_KEY_CODE_9, true },
+    /* ')'   */ { Q_KEY_CODE_0, true },
+    /* '*'   */ { Q_KEY_CODE_8, true },
+    /* '+'   */ { Q_KEY_CODE_EQUAL, true },
+    /* ','   */ { Q_KEY_CODE_COMMA, false },
+    /* '-'   */ { Q_KEY_CODE_MINUS, false },
+    /* '.'   */ { Q_KEY_CODE_DOT, false },
+    /* '/'   */ { Q_KEY_CODE_SLASH, false },
+    /* '0'   */ { Q_KEY_CODE_0, false },
+    /* '1'   */ { Q_KEY_CODE_1, false },
+    /* '2'   */ { Q_KEY_CODE_2, false },
+    /* '3'   */ { Q_KEY_CODE_3, false },
+    /* '4'   */ { Q_KEY_CODE_4, false },
+    /* '5'   */ { Q_KEY_CODE_5, false },
+    /* '6'   */ { Q_KEY_CODE_6, false },
+    /* '7'   */ { Q_KEY_CODE_7, false },
+    /* '8'   */ { Q_KEY_CODE_8, false },
+    /* '9'   */ { Q_KEY_CODE_9, false },
+    /* ':'   */ { Q_KEY_CODE_SEMICOLON, true },
+    /* ';'   */ { Q_KEY_CODE_SEMICOLON, false },
+    /* '<'   */ { Q_KEY_CODE_COMMA, true },
+    /* '='   */ { Q_KEY_CODE_EQUAL, false },
+    /* '>'   */ { Q_KEY_CODE_DOT, true },
+    /* '?'   */ { Q_KEY_CODE_SLASH, true },
+    /* '@'   */ { Q_KEY_CODE_2, true },
+    /* 'A'   */ { Q_KEY_CODE_A, true },
+    /* 'B'   */ { Q_KEY_CODE_B, true },
+    /* 'C'   */ { Q_KEY_CODE_C, true },
+    /* 'D'   */ { Q_KEY_CODE_D, true },
+    /* 'E'   */ { Q_KEY_CODE_E, true },
+    /* 'F'   */ { Q_KEY_CODE_F, true },
+    /* 'G'   */ { Q_KEY_CODE_G, true },
+    /* 'H'   */ { Q_KEY_CODE_H, true },
+    /* 'I'   */ { Q_KEY_CODE_I, true },
+    /* 'J'   */ { Q_KEY_CODE_J, true },
+    /* 'K'   */ { Q_KEY_CODE_K, true },
+    /* 'L'   */ { Q_KEY_CODE_L, true },
+    /* 'M'   */ { Q_KEY_CODE_M, true },
+    /* 'N'   */ { Q_KEY_CODE_N, true },
+    /* 'O'   */ { Q_KEY_CODE_O, true },
+    /* 'P'   */ { Q_KEY_CODE_P, true },
+    /* 'Q'   */ { Q_KEY_CODE_Q, true },
+    /* 'R'   */ { Q_KEY_CODE_R, true },
+    /* 'S'   */ { Q_KEY_CODE_S, true },
+    /* 'T'   */ { Q_KEY_CODE_T, true },
+    /* 'U'   */ { Q_KEY_CODE_U, true },
+    /* 'V'   */ { Q_KEY_CODE_V, true },
+    /* 'W'   */ { Q_KEY_CODE_W, true },
+    /* 'X'   */ { Q_KEY_CODE_X, true },
+    /* 'Y'   */ { Q_KEY_CODE_Y, true },
+    /* 'Z'   */ { Q_KEY_CODE_Z, true },
+    /* '['   */ { Q_KEY_CODE_BRACKET_LEFT, false },
+    /* '\\'  */ { Q_KEY_CODE_BACKSLASH, false },
+    /* ']'   */ { Q_KEY_CODE_BRACKET_RIGHT, false },
+    /* '^'   */ { Q_KEY_CODE_6, true },
+    /* '_'   */ { Q_KEY_CODE_MINUS, true },
+    /* '`'   */ { Q_KEY_CODE_GRAVE_ACCENT, false },
+    /* 'a'   */ { Q_KEY_CODE_A, false },
+    /* 'b'   */ { Q_KEY_CODE_B, false },
+    /* 'c'   */ { Q_KEY_CODE_C, false },
+    /* 'd'   */ { Q_KEY_CODE_D, false },
+    /* 'e'   */ { Q_KEY_CODE_E, false },
+    /* 'f'   */ { Q_KEY_CODE_F, false },
+    /* 'g'   */ { Q_KEY_CODE_G, false },
+    /* 'h'   */ { Q_KEY_CODE_H, false },
+    /* 'i'   */ { Q_KEY_CODE_I, false },
+    /* 'j'   */ { Q_KEY_CODE_J, false },
+    /* 'k'   */ { Q_KEY_CODE_K, false },
+    /* 'l'   */ { Q_KEY_CODE_L, false },
+    /* 'm'   */ { Q_KEY_CODE_M, false },
+    /* 'n'   */ { Q_KEY_CODE_N, false },
+    /* 'o'   */ { Q_KEY_CODE_O, false },
+    /* 'p'   */ { Q_KEY_CODE_P, false },
+    /* 'q'   */ { Q_KEY_CODE_Q, false },
+    /* 'r'   */ { Q_KEY_CODE_R, false },
+    /* 's'   */ { Q_KEY_CODE_S, false },
+    /* 't'   */ { Q_KEY_CODE_T, false },
+    /* 'u'   */ { Q_KEY_CODE_U, false },
+    /* 'v'   */ { Q_KEY_CODE_V, false },
+    /* 'w'   */ { Q_KEY_CODE_W, false },
+    /* 'x'   */ { Q_KEY_CODE_X, false },
+    /* 'y'   */ { Q_KEY_CODE_Y, false },
+    /* 'z'   */ { Q_KEY_CODE_Z, false },
+    /* '{'   */ { Q_KEY_CODE_BRACKET_LEFT, true },
+    /* '|'   */ { Q_KEY_CODE_BACKSLASH, true },
+    /* '}'   */ { Q_KEY_CODE_BRACKET_RIGHT, true },
+    /* '~'   */ { Q_KEY_CODE_GRAVE_ACCENT, true },
+};
+
+static struct {
+    struct xemu_console *scon;
+    char buf[PASTE_MAX_CHARS];
+    size_t len, pos;
+    bool key_down, shift_used;
+    QKeyCode key;
+    uint64_t next_ms;
+} paste_state;
+
+static void paste_release_key(void)
+{
+    if (paste_state.key_down) {
+        qkbd_state_key_event(paste_state.scon->kbd, paste_state.key, false);
+        if (paste_state.shift_used) {
+            qkbd_state_key_event(paste_state.scon->kbd, Q_KEY_CODE_SHIFT, false);
+        }
+        paste_state.key_down = false;
+    }
+}
+
+static void paste_cancel(void)
+{
+    if (paste_state.scon) {
+        paste_release_key();
+    }
+    paste_state.scon = NULL;
+    paste_state.len = paste_state.pos = 0;
+}
+
+static void paste_start(struct xemu_console *scon)
+{
+    paste_cancel();
+
+    if (!SDL_HasClipboardText()) {
+        return;
+    }
+    char *text = SDL_GetClipboardText();
+    if (!text) {
+        return;
+    }
+    for (const char *p = text; *p && paste_state.len < PASTE_MAX_CHARS; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 0x20 && c < 0x7f) {
+            paste_state.buf[paste_state.len++] = (char)c;
+        }
+    }
+    SDL_free(text);
+    if (paste_state.len == 0) {
+        return;
+    }
+
+    /* Let go of any modifiers the user is holding (Ctrl for Ctrl+V), or the
+     * guest would see Ctrl+<char> instead of <char>. */
+    static const QKeyCode mods[] = {
+        Q_KEY_CODE_CTRL, Q_KEY_CODE_CTRL_R, Q_KEY_CODE_SHIFT,
+        Q_KEY_CODE_SHIFT_R, Q_KEY_CODE_ALT, Q_KEY_CODE_ALT_R,
+    };
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        qkbd_state_key_event(scon->kbd, mods[i], false);
+    }
+
+    paste_state.scon = scon;
+    paste_state.next_ms = SDL_GetTicks() + PASTE_KEY_GAP_MS;
+}
+
+static void paste_pump(struct xemu_console *scon)
+{
+    if (paste_state.scon != scon) {
+        return;
+    }
+    if (SDL_GetTicks() < paste_state.next_ms) {
+        return;
+    }
+
+    if (paste_state.key_down) {
+        paste_release_key();
+        paste_state.pos++;
+        paste_state.next_ms = SDL_GetTicks() + PASTE_KEY_GAP_MS;
+    } else if (paste_state.pos < paste_state.len) {
+        unsigned char c = (unsigned char)paste_state.buf[paste_state.pos];
+        const typeof(paste_keymap[0]) *m = &paste_keymap[c - 0x20];
+        if (m->key == Q_KEY_CODE_UNMAPPED) {
+            paste_state.pos++;
+            return;
+        }
+        if (m->shift) {
+            qkbd_state_key_event(scon->kbd, Q_KEY_CODE_SHIFT, true);
+        }
+        qkbd_state_key_event(scon->kbd, m->key, true);
+        paste_state.key = m->key;
+        paste_state.shift_used = m->shift;
+        paste_state.key_down = true;
+        paste_state.next_ms = SDL_GetTicks() + PASTE_KEY_DOWN_MS;
+    } else {
+        paste_state.scon = NULL;
+    }
+}
+
 static void process_key(struct xemu_console *scon, SDL_KeyboardEvent *ev)
 {
     int qcode;
@@ -415,6 +625,12 @@ static void handle_keydown(SDL_Event *ev)
         default:
             break;
         }
+    }
+    if (!gui_keysym && !ev->key.repeat && ev->key.scancode == SDL_SCANCODE_V &&
+        (SDL_GetModState() & SDL_KMOD_CTRL) &&
+        !(SDL_GetModState() & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+        paste_start(scon);
+        gui_keysym = 1;
     }
     if (!gui_keysym) {
         process_key(scon, &ev->key);
@@ -993,6 +1209,7 @@ static void poll_events(struct xemu_console *scon)
     }
 
     xemu_main_loop_lock();
+    paste_pump(scon);
     xemu_input_update_controllers();
     xemu_main_loop_unlock();
 }
