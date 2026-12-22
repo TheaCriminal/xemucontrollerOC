@@ -129,7 +129,7 @@ bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
             { XBOX_EEPROM_VERSION_R2, "05", XBOX_WEEK(2, 45), XBOX_WEEK(4, 13), 6,
               100000 },
             // 1.6: China
-            { XBOX_EEPROM_VERSION_R3, "05", XBOX_WEEK(4, 14), XBOX_WEEK(5, 52), 6,
+            { XBOX_EEPROM_VERSION_R3, "05", XBOX_WEEK(4, 14), XBOX_WEEK(5, 35), 6,
               100000 },
         };
         G_STATIC_ASSERT(sizeof(e.serial) == 12);
@@ -164,6 +164,12 @@ bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
         int year = when / 52;
         int week = when % 52 + 1;
         int line = g_random_int_range(1, factories[f].lines + 1);
+
+        // Mexico lines 1 and 6 moved to China around April 2002
+        if (strcmp(factories[f].code, "02") == 0 && when >= XBOX_WEEK(2, 14)) {
+            line = g_random_int_range(2, 6);         // 2..5
+        }
+
         int unit = g_random_int_range(1, factories[f].units + 1);
 
         char buf[13];                                 // 12 digits + NUL
