@@ -105,27 +105,59 @@ bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
     memcpy(e.mac, "\x00\x50\xF2", 3);
     qcrypto_random_bytes(e.mac + 3, sizeof(e.mac) - 3, &error_fatal);
 
-    // Generate a realistic Xbox serial number (LNNNNNNYWWFF, 12 digits)
+    // Generate a realistic North American Xbox serial: LNNNNNNYWWFF (12 digits)
+    // L = line, N = unit, Y = year, W = week, F = factory
     {
-        static const char *factories[] = { "02", "03", "05", "06" };
+        // Weeks counted linearly. y is the year since 2000 (the Y digit).
+        #define XBOX_WEEK(y, w) ((y) * 52 + (w) - 1)
+
+        // Approximate windows for 110V/NTSC production.
+        static const struct {
+            const char *code;
+            int first, last, lines;
+        } factories[] = {
+            // Mexico: Oct 2001 - Dec 2002
+            { "02", XBOX_WEEK(1, 40), XBOX_WEEK(2, 52), 6 },
+            // Hungary: late 2001, before it switched to 220V
+            { "03", XBOX_WEEK(1, 40), XBOX_WEEK(1, 52), 4 },
+            // China: Nov 2002 - 2005
+            { "05", XBOX_WEEK(2, 45), XBOX_WEEK(5, 52), 6 },
+        };
         G_STATIC_ASSERT(sizeof(e.serial) == 12);
 
-        int factory  = g_random_int_range(0, 4);
-        int year     = g_random_int_range(1, 6);          // 1..5 -> 2001..2005
-        int week_min = (year == 1) ? 30 : 1;              // launch was Nov 2001
-        int week     = g_random_int_range(week_min, 53);  // up to 52
-        int line     = g_random_int_range(1, 10);         // 1..9
-        int unit     = g_random_int_range(1, 1000000);    // 000001..999999
+        // Weight factories by window length, so that Hungary's few weeks
+        // don't account for a third of all serials
+        int total = 0;
+        for (int i = 0; i < G_N_ELEMENTS(factories); i++) {
+            total += factories[i].last - factories[i].first + 1;
+        }
 
-        char buf[13];                                     // 12 digits + NUL
+        int f = 0;
+        int pick = g_random_int_range(0, total);      // end is exclusive
+        while (pick > factories[f].last - factories[f].first) {
+            pick -= factories[f].last - factories[f].first + 1;
+            f++;
+        }
+
+        int when = factories[f].first + pick;
+        int year = when / 52;
+        int week = when % 52 + 1;
+        int line = g_random_int_range(1, factories[f].lines + 1);
+        int unit = g_random_int_range(1, 200001);     // per factory, per week
+
+        char buf[13];                                 // 12 digits + NUL
         snprintf(buf, sizeof(buf), "%1d%06d%1d%02d%s",
-                 line, unit, year, week, factories[factory]);
-        memcpy(e.serial, buf, sizeof(e.serial));          // field has no NUL
+                 line, unit, year, week, factories[f].code);
+        memcpy(e.serial, buf, sizeof(e.serial));      // field has no NUL
+
+        #undef XBOX_WEEK
     }
 
-    // FIXME: temporarily set default London (GMT+0) time zone and English language
-    memcpy(e.user_section, "\x00\x00\x00\x00\x47\x4D\x54\x00\x42\x53\x54\x00" \
-    "\x00\x00\x00\x00\x00\x00\x00\x00\x0A\x05\x00\x02\x03\x05\x00\x01\x00\x00" \
+    // FIXME: temporarily set default US Eastern time zone and English language
+    // Bias is +300 minutes (UTC-5), names are EST/EDT. DST runs from the
+    // second Sunday of March to the first Sunday of November, at 2am.
+    memcpy(e.user_section, "\x2C\x01\x00\x00\x45\x53\x54\x00\x45\x44\x54\x00" \
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x0B\x01\x00\x02\x03\x02\x00\x02\x00\x00" \
     "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xC4\xFF\xFF\xFF", 44);
     *(uint32_t*)(e.user_section + 0x2C) = cpu_to_le32(1);
 
